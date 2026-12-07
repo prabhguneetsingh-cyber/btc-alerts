@@ -43,6 +43,7 @@ COOLDOWN = 4
 LOOKBACK = 6  # on every run, also check this many most recent closed candles (catches late runs)
 DRY_RUN = False  # --dry-run: print what would be sent, send nothing, save nothing
 DEBUG_ROWS = 12
+TAG = ""  # --tag: label for a second, separate setup on the same symbol/timeframe
 BARS = 1000  # history to load; the adaptive lines need a few hundred bars to settle
 
 UNITS = {"m": 60, "h": 3600, "d": 86400}
@@ -265,7 +266,8 @@ def print_debug(symbol: str, tf: str, ltf: pd.DataFrame, d: dict, buy, sell, row
 
 
 def check(args, symbol: str, tf: str, htf_tf: str) -> None:
-    state_file = Path(f".state_{symbol.replace('/', '_')}_{tf}.json")
+    tag_txt = f" {TAG}" if TAG else ""
+    state_file = Path(f".state_{symbol.replace('/', '_')}_{tf}{'_' + TAG if TAG else ''}.json")
     ltf, htf = fetch(args, symbol, tf), fetch(args, symbol, htf_tf)
     dbg = {}
     buy, sell = compute(ltf, htf, tf_seconds(htf_tf), dbg)
@@ -320,7 +322,7 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
                     head, result = "TAKE PROFIT HIT", f"\nResult: +{TP_PCT}%"
                 else:
                     head, result = "STOP LOSS HIT", f"\nResult: -{SL_PCT}%"
-                telegram(f"{head} ({trade['side']})\n{symbol} ({tf})\n"
+                telegram(f"{head} ({trade['side']})\n{symbol} ({tf}{tag_txt})\n"
                          f"Entry {px(trade['entry'])} | TP {px(trade['tp'])} | SL {px(trade['sl'])}\n"
                          f"Hit on the {when}{result}")
                 trade = None
@@ -336,7 +338,7 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
             pnl = (cl[i] / trade["entry"] - 1) * 100
             if trade["side"] == "SELL":
                 pnl = -pnl
-            telegram(f"OPPOSITE SIGNAL - strategy closes the {trade['side']} ({symbol} {tf})\n"
+            telegram(f"OPPOSITE SIGNAL - strategy closes the {trade['side']} ({symbol} {tf}{tag_txt})\n"
                      f"Entry {px(trade['entry'])}, closed at {px(cl[i])}\n"
                      f"Result: {pnl:+.2f}%\n{when[0].upper() + when[1:]}")
             trade = None
@@ -356,7 +358,7 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
         if trade is not None:
             note = f"\nNote: a {trade['side']} from earlier is still open (the strategy ignores repeat signals)"
 
-        telegram(f"FOUR LINE SYSTEM {side}\n{symbol} ({tf})\n"
+        telegram(f"FOUR LINE SYSTEM {side}\n{symbol} ({tf}{tag_txt})\n"
                  f"Signal {when}\n"
                  f"Entry ~ {px(price)}\n"
                  f"Price now ~ {px(price_now)} ({moved:+.2f}% since entry)\n"
@@ -369,7 +371,7 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
 
 
 def main() -> None:
-    global LEN1, LEN2, LEN3, LEN4, ADX_LEN, MIN_ADX, TP_PCT, SL_PCT, COOLDOWN, LOOKBACK, USE_HTF, USE_ADX, DRY_RUN, DEBUG_ROWS
+    global LEN1, LEN2, LEN3, LEN4, ADX_LEN, MIN_ADX, TP_PCT, SL_PCT, COOLDOWN, LOOKBACK, USE_HTF, USE_ADX, DRY_RUN, DEBUG_ROWS, TAG
     p = argparse.ArgumentParser()
     p.add_argument("--source", choices=["ccxt", "twelvedata", "yf"], default="ccxt")
     p.add_argument("--exchange", default="binance", help="ccxt exchange id")
@@ -386,6 +388,7 @@ def main() -> None:
     p.add_argument("--lookback", type=int, default=6, help="closed candles re-checked on every run")
     p.add_argument("--no-htf", action="store_true", help="turn the higher timeframe filter off")
     p.add_argument("--no-adx", action="store_true", help="turn the ADX filter off")
+    p.add_argument("--tag", default="", help="label for a second setup on the same symbol/timeframe, e.g. B")
     p.add_argument("--dry-run", action="store_true", help="print alerts instead of sending; save nothing")
     p.add_argument("--debug-rows", type=int, default=12, help="candles shown in the log table")
     p.add_argument("--poll", type=int, default=60, help="seconds between checks")
@@ -397,6 +400,7 @@ def main() -> None:
     COOLDOWN, LOOKBACK = args.cooldown, args.lookback
     USE_HTF, USE_ADX = not args.no_htf, not args.no_adx
     DRY_RUN, DEBUG_ROWS = args.dry_run, args.debug_rows
+    TAG = args.tag.strip()
 
     if args.ping:
         telegram("Four Line alerts: test message OK")
