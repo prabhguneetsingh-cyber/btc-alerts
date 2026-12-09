@@ -3,6 +3,8 @@
 import argparse
 import json
 import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -29,6 +31,13 @@ DRY_RUN = False
 DEBUG_ROWS = 12
 TAG = ""
 BARS = 1000
+
+# Only the run with this tag talks to the Delta bridge (name kept on purpose,
+# it is the same name on the bridge server).
+LIVE_TAG = "DO-NOT-TRADE"
+MAX_AGE_MIN = 7        # only open a new order if the signal candle closed this recently
+BRIDGE_TIMEOUT = 15    # seconds
+ERRORS = 0             # counts failed checks so the workflow run can go red
 
 UNITS = {"m": 60, "h": 3600, "d": 86400}
 
@@ -386,6 +395,79 @@ def telegram(text: str) -> None:
         raise RuntimeError("Telegram: the message could not be delivered to any chat")
 
 
+def telegram_safe(text: str) -> None:
+    """Telegram must never be able to stop an order or a state save."""
+    try:
+        telegram(text)
+    except Exception as e:
+        print(f"Telegram failed: {e}")
+
+
+# ==================================================
+# STATE LOCKING (so a crash can never cause a repeat order)
+# ==================================================
+
+def persist_state() -> bool:
+    """On GitHub Actions: commit and push the .state_*.json files RIGHT NOW.
+    Returns True if the state is safely stored (or we are not on Actions)."""
+    if DRY_RUN or os.environ.get("GITHUB_ACTIONS") != "true":
+        return True
+
+    def git(*a):
+        return subprocess.run(["git", *a], capture_output=True, text=True, timeout=60)
+
+    try:
+        files = [str(p) for p in Path(".").glob(".state_*.json")]
+        if not files:
+            return True
+
+        git("config", "user.name", "alerts-bot")
+        git("config", "user.email", "alerts-bot@users.noreply.github.com")
+        git("add", "--", *files)
+
+        if git("diff", "--cached", "--quiet").returncode == 0:
+            return True  # nothing new to store
+
+        if git("commit", "-m", "update alert state").returncode != 0:
+            return False
+
+        for _ in range(3):
+            git("pull", "--rebase")
+            if git("push").returncode == 0:
+                return True
+            time.sleep(2)
+    except Exception as e:
+        print(f"State lock failed: {type(e).__name__}")
+    return False
+
+
+# ==================================================
+# DELTA BRIDGE
+# ==================================================
+
+def bridge_post(url: str, token: str, payload: dict) -> str:
+    """Returns 'ok', 'duplicate', 'rejected' (bridge said no) or 'unknown'
+    (timeout / server error: the order MAY exist, never retry blindly)."""
+    try:
+        r = requests.post(
+            url,
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=BRIDGE_TIMEOUT,
+        )
+        print(f"Delta bridge: HTTP {r.status_code}")  # never print the reply body: this log is public
+        if r.ok:
+            return "ok"
+        if r.status_code == 409:
+            return "duplicate"
+        if 400 <= r.status_code < 500:
+            return "rejected"
+        return "unknown"
+    except requests.RequestException as e:
+        print(f"Delta bridge error: {type(e).__name__}")
+        return "unknown"
+
+
 # ==================================================
 # DEBUG LOGS
 # ==================================================
@@ -440,6 +522,16 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
             return
         state_file.write_text(json.dumps({"sent": sorted(sent)[-20:], "trade": trade}))
 
+    def lock() -> bool:
+        """Save the state and push it to GitHub before any order goes out."""
+        save()
+        return persist_state()
+
+    is_live_run = (TAG == LIVE_TAG)
+    bridge_url = os.environ.get("BRIDGE_URL", "")
+    bridge_token = os.environ.get("BRIDGE_TOKEN", "")
+    bridge_ready = is_live_run and not DRY_RUN and bool(bridge_url) and bool(bridge_token)
+
     tf_sec = tf_seconds(tf)
     now = pd.Timestamp.now(tz="UTC")
     n = len(ltf)
@@ -470,6 +562,7 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
 
         # ------------------------------------------
         # CHECK TAKE PROFIT AND STOP LOSS
+        # (the real TP/SL live on Delta; this only updates the script's own record)
         # ------------------------------------------
         if trade is not None and i > trade_idx:
             is_long = trade["side"] == "BUY"
@@ -487,7 +580,7 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
                     head = "STOP LOSS HIT"
                     result = f"\nResult: -{SL_PCT}%"
 
-                telegram(
+                telegram_safe(
                     f"{head} ({trade['side']})\n"
                     f"{symbol} ({tf}{tag_txt})\n"
                     f"Entry {px(trade['entry'])} | TP {px(trade['tp'])} | SL {px(trade['sl'])}\n"
@@ -507,18 +600,49 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
         # OPPOSITE SIGNAL EXIT
         # ------------------------------------------
         if trade is not None and i > trade_idx and trade["side"] != side:
-            pnl = (cl[i] / trade["entry"] - 1) * 100
-            if trade["side"] == "SELL":
+            old = trade
+            pnl = (cl[i] / old["entry"] - 1) * 100
+            if old["side"] == "SELL":
                 pnl = -pnl
 
-            telegram(
-                f"OPPOSITE SIGNAL - strategy closes the {trade['side']} ({symbol} {tf}{tag_txt})\n"
-                f"Entry {px(trade['entry'])}, closed at {px(cl[i])}\n"
+            # forget the old trade and lock that BEFORE any close order goes out
+            trade = None
+            locked = lock()
+
+            telegram_safe(
+                f"OPPOSITE SIGNAL - strategy closes the {old['side']} ({symbol} {tf}{tag_txt})\n"
+                f"Entry {px(old['entry'])}, closed at {px(cl[i])}\n"
                 f"Result: {pnl:+.2f}%\n"
                 f"{when[0].upper() + when[1:]}"
             )
-            trade = None
-            save()
+
+            # close the real Delta position, only if this script really opened one
+            if bridge_ready and old.get("live"):
+                if not locked:
+                    telegram_safe(
+                        f"CLOSE NOT SENT to Delta for the {old['side']}: could not lock state. "
+                        f"Close it manually."
+                    )
+                else:
+                    close_side = "sell" if old["side"] == "BUY" else "buy"
+                    res = bridge_post(bridge_url, bridge_token, {
+                        "action": "close",
+                        "side": close_side,
+                        "size": 1,
+                        "reduce_only": True,
+                        "signal_id": f"{symbol}-{tf}-{TAG}-{bar_open}-close",
+                    })
+                    if res in ("ok", "duplicate"):
+                        telegram_safe(f"CLOSE SENT to Delta for the {old['side']} ({symbol} {tf}).")
+                    elif res == "rejected":
+                        telegram_safe(
+                            f"CLOSE REJECTED by the bridge for the {old['side']}. Check Delta manually."
+                        )
+                    else:
+                        telegram_safe(
+                            f"CLOSE STATUS UNKNOWN for the {old['side']} (bridge timed out or errored). "
+                            f"Check Delta manually before trusting the next order."
+                        )
 
         # ------------------------------------------
         # DUPLICATE ALERT PROTECTION
@@ -542,9 +666,9 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
             note = f"\nNote: a {trade['side']} from earlier is still open (the strategy ignores repeat signals)"
 
         # ------------------------------------------
-        # SEND TELEGRAM ALERT
+        # SEND TELEGRAM ALERT (a Telegram failure must not block the order)
         # ------------------------------------------
-        telegram(
+        telegram_safe(
             f"FOUR LINE SYSTEM {side}\n"
             f"{symbol} ({tf}{tag_txt})\n"
             f"Signal {when}\n"
@@ -554,69 +678,76 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
             f"SL {px(sl)} (-{SL_PCT}%){note}"
         )
 
-        # --- SEND TO DELTA BRIDGE (guarded) ---
-        if TAG == "DO-NOT-TRADE":
-            bridge_url = os.environ.get("BRIDGE_URL", "")
-            bridge_token = os.environ.get("BRIDGE_TOKEN", "")
-            max_age_min = 3  # only trade a signal whose candle closed this recently
-
-            skip = None
+        # ------------------------------------------
+        # DECIDE IF A DELTA ORDER SHOULD GO OUT
+        # ------------------------------------------
+        skip = None
+        if is_live_run:
             if DRY_RUN:
                 skip = "dry run"
             elif not bridge_url or not bridge_token:
                 skip = "bridge is not configured"
             elif trade is not None:
                 skip = f"a {trade['side']} is already open, so the strategy ignores this repeat"
-            elif age_min > max_age_min:
+            elif age_min > MAX_AGE_MIN:
                 skip = f"the signal is {age_min:.0f} min old"
 
-            if skip is not None:
-                print(f"Delta bridge: no order ({skip})")
-                if not DRY_RUN and bridge_url and bridge_token:
-                    try:
-                        telegram(f"NO ORDER placed on Delta for this {side}: {skip}.")
-                    except Exception:
-                        pass
-            else:
-                ok = False
-                try:
-                    r = requests.post(
-                        bridge_url,
-                        json={
-                            "side": "buy" if side == "BUY" else "sell",
-                            "size": 1,
-                            "signal_id": f"{symbol}-{tf}-{TAG}-{key}",
-                            "tp_pct": TP_PCT,
-                            "sl_pct": SL_PCT,
-                        },
-                        headers={"Authorization": f"Bearer {bridge_token}"},
-                        timeout=8,
-                    )
-                    ok = r.ok
-                    print(f"Delta bridge: HTTP {r.status_code}")  # never print the reply body: this log is public
-                except requests.RequestException as e:
-                    print(f"Delta bridge error: {type(e).__name__}")
-                try:
-                    telegram(
-                        f"ORDER SENT to Delta: {side} (size 1) for {symbol} {tf}."
-                        if ok else
-                        f"ORDER NOT PLACED on Delta for this {side} (the bridge did not accept it). Check it manually."
-                    )
-                except Exception:
-                    pass
-        # ---------------------------------
-
+        # mark this signal as handled first, so it can never fire twice
         sent.add(key)
-
+        opened_here = False
         if trade is None:
             trade = {
                 "side": side,
                 "entry": price,
                 "tp": tp,
                 "sl": sl,
-                "bar": key
+                "bar": key,
+                "live": False,
             }
             trade_idx = i
+            opened_here = True
+
+        if not is_live_run:
+            save()
+            continue
+
+        if skip is None:
+            # lock state to GitHub BEFORE the order, so a crash can't repeat it
+            if not lock():
+                skip = "could not lock state, so the order was not risked"
+
+        if skip is not None:
+            print(f"Delta bridge: no order ({skip})")
+            save()
+            if not DRY_RUN and bridge_url and bridge_token:
+                telegram_safe(f"NO ORDER placed on Delta for this {side}: {skip}.")
+            continue
+
+        res = bridge_post(bridge_url, bridge_token, {
+            "side": "buy" if side == "BUY" else "sell",
+            "size": 1,
+            "signal_id": f"{symbol}-{tf}-{TAG}-{key}",
+            "tp_pct": TP_PCT,
+            "sl_pct": SL_PCT,
+        })
+
+        if res in ("ok", "duplicate"):
+            if opened_here:
+                trade["live"] = True
+            telegram_safe(f"ORDER SENT to Delta: {side} (size 1) for {symbol} {tf}.")
+        elif res == "rejected":
+            telegram_safe(
+                f"ORDER NOT PLACED on Delta for this {side} (the bridge rejected it). Check it manually."
+            )
+        else:
+            # timeout or server error: the order may exist. Treat it as live
+            # so the next opposite signal still tries to close it. Never retry.
+            if opened_here:
+                trade["live"] = True
+            telegram_safe(
+                f"ORDER STATUS UNKNOWN for this {side} on Delta (bridge timed out or errored). "
+                f"Check Delta before doing anything. It was NOT retried."
+            )
 
         save()
 
@@ -629,7 +760,7 @@ def main() -> None:
     global LEN1, LEN2, LEN3, LEN4
     global ADX_LEN, MIN_ADX, TP_PCT, SL_PCT
     global COOLDOWN, LOOKBACK, USE_HTF, USE_ADX
-    global DRY_RUN, DEBUG_ROWS, TAG
+    global DRY_RUN, DEBUG_ROWS, TAG, ERRORS
 
     p = argparse.ArgumentParser()
     p.add_argument("--source", choices=["ccxt", "twelvedata", "yf"], default="ccxt")
@@ -684,12 +815,17 @@ def main() -> None:
                 try:
                     check(args, symbol, tf, args.htf)
                 except Exception as e:
+                    ERRORS += 1
                     print(f"error {symbol} {tf}:", e)
 
         if args.once:
             break
 
         time.sleep(args.poll)
+
+    # make failures visible: the run goes red instead of looking like "no signals"
+    if ERRORS:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
