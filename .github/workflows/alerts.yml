@@ -44,6 +44,9 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # ADDED THESE TWO LINES HERE:
+          BRIDGE_URL: ${{ secrets.BRIDGE_URL }}
+          BRIDGE_TOKEN: ${{ secrets.BRIDGE_TOKEN }}
         run: python kraken_3m.py --once --source ccxt --exchange kraken --symbol BTC/USD --tf 5m --htf 3m --lens 3,4,14,49 --adx-len 20 --min-adx 14 --tp 4 --sl 1 --cooldown 3 --tag DO-NOT-TRADE
 
       - name: Save alert state
