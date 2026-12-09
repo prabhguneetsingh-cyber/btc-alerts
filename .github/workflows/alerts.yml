@@ -27,6 +27,7 @@ jobs:
       - run: pip install -r requirements.txt
 
       - name: Check BTC (15m only)
+        continue-on-error: true
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -46,7 +47,6 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           BRIDGE_URL: ${{ secrets.BRIDGE_URL }}
           BRIDGE_TOKEN: ${{ secrets.BRIDGE_TOKEN }}
-        # CHANGED kraken_3m.py TO four_lines_alerts.py HERE:
         run: python four_lines_alerts.py --once --source ccxt --exchange kraken --symbol BTC/USD --tf 5m --htf 3m --lens 3,4,14,49 --adx-len 20 --min-adx 14 --tp 4 --sl 1 --cooldown 3 --tag DO-NOT-TRADE
 
       - name: Save alert state
@@ -55,4 +55,10 @@ jobs:
           git config user.name "alerts-bot"
           git config user.email "alerts-bot@users.noreply.github.com"
           git add .state_*.json 2>/dev/null || true
-          git diff --cached --quiet || (git commit -m "update alert state" && git push)
+          if ! git diff --cached --quiet; then
+            git commit -m "update alert state"
+            for i in 1 2 3; do
+              git pull --rebase && git push && break
+              sleep 3
+            done
+          fi
