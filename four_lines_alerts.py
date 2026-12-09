@@ -949,6 +949,21 @@ def check(
             f"SL {px(sl)} (-{SL_PCT}%){note}"
         )
 
+        # --- NEW: SEND TO DELTA BRIDGE ---
+        try:
+            # Only trade if this is the DO-NOT-TRADE setup
+            if TAG == "DO-NOT-TRADE":
+                delta_side = "buy" if side == "BUY" else "sell"
+                response = requests.post(
+                    "http://87.76.165.14:5000/trade",
+                    json={"side": delta_side, "size": 1},
+                    timeout=5
+                )
+                print(f"Delta Bridge Response: {response.text}")
+        except Exception as e:
+            print(f"Delta Bridge Error: {e}")
+        # ---------------------------------
+
         sent.add(key)
 
         if trade is None:
