@@ -639,7 +639,7 @@ def print_debug(symbol: str, tf: str, ltf: pd.DataFrame, d: dict, buy, sell, row
 # SIGNAL AND TRADE TRACKING
 # ==================================================
 
-def strategy_entries(df, buy, sell):
+def strategy_entries(df, buy, sell, exits=None):
     """Replay Pine's single-position model; exits are submitted at the close
     after entry, since Pine does not enable calc_on_order_fills.
     Both-hit candles are treated as flat; their P&L is not inferred.
@@ -652,7 +652,12 @@ def strategy_entries(df, buy, sell):
         if side is not None and i >= entry_i + 2:
             tp = entry * (1 + TP_PCT / 100 if side == "BUY" else 1 - TP_PCT / 100)
             sl = entry * (1 - SL_PCT / 100 if side == "BUY" else 1 + SL_PCT / 100)
-            if (row.high >= tp or row.low <= sl) if side == "BUY" else (row.low <= tp or row.high >= sl):
+            hit_tp = row.high >= tp if side == "BUY" else row.low <= tp
+            hit_sl = row.low <= sl if side == "BUY" else row.high >= sl
+            if hit_tp or hit_sl:
+                if exits is not None:
+                    reason = "TP/SL both touched (order unknown)" if hit_tp and hit_sl else "TP" if hit_tp else "SL"
+                    exits.append((i, side, entry_i, entry, tp, sl, reason))
                 side = None
         signal = "BUY" if buy[i] else "SELL" if sell[i] else None
         if signal is not None and signal != side:
@@ -683,9 +688,11 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
         if missing:
             raise RuntimeError("Incomplete confirmation coverage; no order sent")
     print_debug(symbol, tf, ltf, dbg, buy, sell, DEBUG_ROWS)
-    events = strategy_entries(ltf, buy, sell)
+    exits = []
+    events = strategy_entries(ltf, buy, sell, exits)
     state = {} if DRY_RUN or not state_file.exists() else json.loads(state_file.read_text())
     sent = set(state.get("sent", []))
+    exit_sent = set(state.get("exit_sent", []))
     if state.get("last"):
         sent.add(state["last"])
     url, token = os.environ.get("BRIDGE_URL", ""), os.environ.get("BRIDGE_TOKEN", "")
@@ -693,9 +700,57 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
     now = pd.Timestamp.now(tz="UTC")
     def save():
         if not DRY_RUN:
-            state_file.write_text(json.dumps({"sent": sorted(sent)[-100:], "trade": None}))
+            state_file.write_text(json.dumps({**state, "sent": sorted(sent)[-100:], "exit_sent": sorted(exit_sent)[-200:], "trade": None}))
     for i, side, previous in events[-10:]:
         print(f"Strategy entry: {ltf['time'].iloc[i]} {side} previous={previous} price={ltf['close'].iloc[i]:.2f}")
+    # Replay only confirmed candles for entries. For notifications only,
+    # append the current Bitstamp candle with both entry signals disabled.
+    exit_frame = ltf
+    if args.source == "ccxt" and args.exchange == "bitstamp" and events:
+        try:
+            import ccxt
+            ex = ccxt.bitstamp({"enableRateLimit": True, "timeout": 10000})
+            step = tf_seconds(tf) * 1000
+            current = (ex.milliseconds() // step) * step
+            expected_next = int(ltf["time"].iloc[-1].timestamp() * 1000) + step
+            if current == expected_next:
+                rows = ex.fetch_ohlcv(symbol, tf, since=current, limit=2)
+                row = next((r for r in rows if r[0] == current), None)
+                if row is not None:
+                    forming = pd.DataFrame([row], columns=["ts", "open", "high", "low", "close", "volume"])
+                    forming["time"] = pd.to_datetime(forming["ts"], unit="ms", utc=True)
+                    exit_frame = pd.concat([ltf, forming], ignore_index=True)
+                    exits = []
+                    strategy_entries(exit_frame, np.append(buy, False), np.append(sell, False), exits)
+        except Exception as exc:
+            print(f"Intrabar exit data unavailable; using closed candles: {type(exc).__name__}")
+    exit_now = pd.Timestamp.now(tz="UTC")
+    # Notify simulated exits separately; never send an exchange order here.
+    # A one-hour catch-up window covers delayed scheduled runs without replaying old history.
+    for i, exit_side, entry_i, entry, tp, sl, reason in exits:
+        closed = exit_frame["time"].iloc[i] + pd.Timedelta(seconds=tf_seconds(tf))
+        forming_exit = i >= len(ltf)
+        age_min = (exit_now - closed).total_seconds() / 60
+        exit_key = f"{closed.isoformat()}|{exit_side}|{ltf['time'].iloc[entry_i].isoformat()}"
+        if not (forming_exit or 0 <= age_min <= 60) or exit_key in exit_sent:
+            continue
+        msg = (f"STRATEGY {reason} | {exit_side} {symbol} {tf}\n"
+               f"Simulated entry: {entry:.2f}\nTP: {tp:.2f} | SL: {sl:.2f}\n"
+               f"Candle {'still forming; touch detected' if forming_exit else 'closed'}: {exit_frame['time'].iloc[i].tz_convert('Asia/Kolkata'):%Y-%m-%d %H:%M IST} (open time)\n"
+               "Bitstamp candle touch only; NOT a confirmed Delta fill.")
+        print(msg)
+        if DRY_RUN:
+            continue
+        if not os.environ.get("TELEGRAM_BOT_TOKEN") or not os.environ.get("TELEGRAM_CHAT_ID"):
+            print("Exit alert not sent: Telegram not configured")
+            continue
+        try:
+            telegram(msg)
+        except Exception as exc:
+            print(f"Exit alert failed: {type(exc).__name__}")
+            continue
+        exit_sent.add(exit_key)
+        save()
     if live:
         if not url or not token:
             raise RuntimeError("Live bridge not configured")
