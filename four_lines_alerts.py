@@ -36,7 +36,9 @@ BARS = 1000
 # it is the same name on the bridge server).
 LIVE_TAG = "DO-NOT-TRADE"
 MAX_AGE_MIN = 7        # only open a new order if the signal candle closed this recently
-BRIDGE_TIMEOUT = 15    # seconds
+BRIDGE_TIMEOUT = 30    # seconds to wait for ONE answer from the bridge
+BRIDGE_RETRIES = 2     # extra tries when the bridge gives no clear answer (safe: the bridge never orders the same signal twice)
+BRIDGE_RETRY_WAIT = 4  # seconds between those tries
 ERRORS = 0             # counts failed checks so the workflow run can go red
 
 UNITS = {"m": 60, "h": 3600, "d": 86400}
@@ -444,10 +446,22 @@ def persist_state() -> bool:
 # ==================================================
 # DELTA BRIDGE
 # ==================================================
+# The bridge (bridge.py on the server) never orders the same signal_id twice once an order MAY exist,
+# so asking again after a timeout is safe. Every answer is boiled down to one of three results:
+#   "ok"       the order/close was handled (now or earlier)
+#   "rejected" the bridge said no, nothing was ordered
+#   "unknown"  no clear answer (timeout / server error): an order MAY exist
 
-def bridge_post(url: str, token: str, payload: dict) -> str:
-    """Returns 'ok', 'duplicate', 'rejected' (bridge said no) or 'unknown'
-    (timeout / server error: the order MAY exist, never retry blindly)."""
+def bridge_base(url: str) -> str:
+    """BRIDGE_URL ends in /trade; the other bridge endpoints live next to it."""
+    u = url.rstrip("/")
+    return u[: -len("/trade")] if u.endswith("/trade") else u
+
+
+def bridge_post(url: str, token: str, payload: dict) -> dict:
+    """One call to the bridge. Returns {"result": "ok" | "rejected" | "unknown", "msg": text for Telegram}.
+    The run log is public, so only the HTTP code and a one-word status are printed here;
+    the bridge's own message goes to Telegram only."""
     try:
         r = requests.post(
             url,
@@ -455,17 +469,97 @@ def bridge_post(url: str, token: str, payload: dict) -> str:
             headers={"Authorization": f"Bearer {token}"},
             timeout=BRIDGE_TIMEOUT,
         )
-        print(f"Delta bridge: HTTP {r.status_code}")  # never print the reply body: this log is public
-        if r.ok:
-            return "ok"
-        if r.status_code == 409:
-            return "duplicate"
-        if 400 <= r.status_code < 500:
-            return "rejected"
-        return "unknown"
     except requests.RequestException as e:
         print(f"Delta bridge error: {type(e).__name__}")
-        return "unknown"
+        return {"result": "unknown", "msg": f"no answer from the bridge ({type(e).__name__})"}
+
+    try:
+        body = r.json() if r.content else {}
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    status = "".join(ch for ch in str(body.get("status", "")) if ch.isalnum())[:20]
+    msg = str(body.get("message", ""))[:200]
+    print(f"Delta bridge: HTTP {r.status_code} status={status or '-'}")
+
+    if r.status_code == 409:
+        # the bridge has seen this signal_id before: use what it stored about it
+        if body.get("stage") == "done":
+            stored = body.get("result") or {}
+            st = str(stored.get("status", "success"))
+            if st in ("success", "flat"):
+                return {"result": "ok", "msg": "already handled earlier"}
+            return {"result": "rejected", "msg": str(stored.get("message", ""))[:200]}
+        return {"result": "unknown", "msg": "an order for this signal may exist, outcome not known"}
+    if r.ok:
+        return {"result": "ok", "msg": msg}
+    if 400 <= r.status_code < 500:
+        return {"result": "rejected", "msg": msg or f"HTTP {r.status_code}"}
+    return {"result": "unknown", "msg": msg or f"HTTP {r.status_code}"}
+
+
+def bridge_send(url: str, token: str, payload: dict) -> dict:
+    """bridge_post, asked again a couple of times while the answer is 'unknown'."""
+    out = bridge_post(url, token, payload)
+    for n in range(BRIDGE_RETRIES):
+        if out["result"] != "unknown":
+            break
+        print(f"Delta bridge: no clear answer, asking again in {BRIDGE_RETRY_WAIT}s ({n + 1}/{BRIDGE_RETRIES})")
+        time.sleep(BRIDGE_RETRY_WAIT)
+        out = bridge_post(url, token, payload)
+    return out
+
+
+def bridge_position(url: str, token: str):
+    """What Delta really holds right now. Returns {"size": signed int, "protected": bool} or None if unreachable.
+    "protected" = the bridge is tracking TP/SL orders for it."""
+    try:
+        r = requests.get(
+            bridge_base(url) + "/position",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=BRIDGE_TIMEOUT,
+        )
+        if not r.ok:
+            print(f"Delta bridge position check: HTTP {r.status_code}")
+            return None
+        b = r.json()
+        return {"size": int(b["size"]), "protected": int(b.get("tracked_orders", 0)) > 0}
+    except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+        print(f"Delta bridge position check failed: {type(e).__name__}")
+        return None
+
+
+def after_failed_open(url: str, token: str, side: str, out: dict, signal_id: str):
+    """The open order did not come back 'ok'. Ask Delta what really happened.
+    Returns (live, telegram_text): live False = no real position (forget the trade),
+    True = a real position exists, None = could not find out (keep the trade so an opposite signal still closes it)."""
+    kind = "rejected the order" if out["result"] == "rejected" else "gave no clear answer"
+    why = f" ({out['msg']})" if out["msg"] else ""
+    head = f"ORDER {side} on Delta: the bridge {kind}{why}."
+
+    pos = bridge_position(url, token)
+    if pos is None:
+        return None, head + "\nCould not check Delta either. CHECK DELTA before doing anything. Not retried."
+    if pos["size"] == 0:
+        return False, head + "\nDelta is FLAT: no order exists. A later signal can still enter."
+
+    held = f"{'long' if pos['size'] > 0 else 'short'} of {abs(pos['size'])}"
+    if (pos["size"] > 0) != (side == "BUY"):
+        return False, head + f"\nWARNING: Delta holds a {held}, the OPPOSITE side. Check it manually."
+    if pos["protected"]:
+        return True, head + f"\nBut Delta shows the {held} IS open, with its TP/SL orders in place."
+
+    # the position exists but the bridge has no TP/SL for it: ask the bridge to add them now
+    prot = bridge_send(url, token, {
+        "action": "protect",
+        "signal_id": f"{signal_id}-protect",
+        "tp_pct": TP_PCT,
+        "sl_pct": SL_PCT,
+    })
+    if prot["result"] == "ok":
+        return True, head + f"\nDelta shows the {held} IS open. It had no TP/SL, so the bridge added them now."
+    return True, head + f"\nDelta shows the {held} IS open WITHOUT TP/SL and adding them failed. CHECK DELTA NOW."
 
 
 # ==================================================
@@ -625,24 +719,34 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
                     )
                 else:
                     close_side = "sell" if old["side"] == "BUY" else "buy"
-                    res = bridge_post(bridge_url, bridge_token, {
+                    out = bridge_send(bridge_url, bridge_token, {
                         "action": "close",
                         "side": close_side,
                         "size": 1,
                         "reduce_only": True,
                         "signal_id": f"{symbol}-{tf}-{TAG}-{bar_open}-close",
                     })
-                    if res in ("ok", "duplicate"):
+                    if out["result"] == "ok":
                         telegram_safe(f"CLOSE SENT to Delta for the {old['side']} ({symbol} {tf}).")
-                    elif res == "rejected":
-                        telegram_safe(
-                            f"CLOSE REJECTED by the bridge for the {old['side']}. Check Delta manually."
-                        )
                     else:
-                        telegram_safe(
-                            f"CLOSE STATUS UNKNOWN for the {old['side']} (bridge timed out or errored). "
-                            f"Check Delta manually before trusting the next order."
-                        )
+                        why = f" ({out['msg']})" if out["msg"] else ""
+                        pos = bridge_position(bridge_url, bridge_token)
+                        if pos is not None and pos["size"] == 0:
+                            telegram_safe(
+                                f"CLOSE for the {old['side']}: the bridge gave no clear answer{why}, "
+                                f"but Delta is FLAT now, so it is closed."
+                            )
+                        elif pos is not None:
+                            held = f"{'long' if pos['size'] > 0 else 'short'} of {abs(pos['size'])}"
+                            telegram_safe(
+                                f"CLOSE NOT CONFIRMED for the {old['side']}{why}: Delta still holds a {held}. "
+                                f"CLOSE IT MANUALLY."
+                            )
+                        else:
+                            telegram_safe(
+                                f"CLOSE STATUS UNKNOWN for the {old['side']}{why}, and Delta could not be checked. "
+                                f"Check Delta manually before trusting the next order."
+                            )
 
         # ------------------------------------------
         # DUPLICATE ALERT PROTECTION
@@ -718,36 +822,37 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
 
         if skip is not None:
             print(f"Delta bridge: no order ({skip})")
+            if opened_here and bridge_ready:
+                # no order went out, so there is no real trade: do not let a phantom trade block later signals
+                trade = None
+                skip += ". A later signal can still enter"
             save()
             if not DRY_RUN and bridge_url and bridge_token:
                 telegram_safe(f"NO ORDER placed on Delta for this {side}: {skip}.")
             continue
 
-        res = bridge_post(bridge_url, bridge_token, {
+        sig_id = f"{symbol}-{tf}-{TAG}-{key}"
+        out = bridge_send(bridge_url, bridge_token, {
             "side": "buy" if side == "BUY" else "sell",
             "size": 1,
-            "signal_id": f"{symbol}-{tf}-{TAG}-{key}",
+            "signal_id": sig_id,
             "tp_pct": TP_PCT,
             "sl_pct": SL_PCT,
         })
 
-        if res in ("ok", "duplicate"):
+        if out["result"] == "ok":
             if opened_here:
                 trade["live"] = True
             telegram_safe(f"ORDER SENT to Delta: {side} (size 1) for {symbol} {tf}.")
-        elif res == "rejected":
-            telegram_safe(
-                f"ORDER NOT PLACED on Delta for this {side} (the bridge rejected it). Check it manually."
-            )
         else:
-            # timeout or server error: the order may exist. Treat it as live
-            # so the next opposite signal still tries to close it. Never retry.
-            if opened_here:
-                trade["live"] = True
-            telegram_safe(
-                f"ORDER STATUS UNKNOWN for this {side} on Delta (bridge timed out or errored). "
-                f"Check Delta before doing anything. It was NOT retried."
-            )
+            # no clear "ok": ask Delta what really happened instead of guessing
+            live, text = after_failed_open(bridge_url, bridge_token, side, out, sig_id)
+            if live is False:
+                if opened_here:
+                    trade = None  # nothing real is open: later signals may enter
+            elif opened_here:
+                trade["live"] = True  # open, or not known: keep it so an opposite signal still tries to close it
+            telegram_safe(text)
 
         save()
 
