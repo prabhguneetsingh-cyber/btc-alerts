@@ -299,15 +299,42 @@ def fetch_ccxt(exchange: str, symbol: str, tf: str) -> pd.DataFrame:
         start = ((end - 14 * 86400 * 1000) // step) * step
         raw = []
         cursor = start
+        # Bound retry waiting across the entire fetch, not each page.
+        deadline = time.monotonic() + 65
+        tail_ok = 3 if native_tf == "3m" else 0
         while cursor < end:
             count = min(1000, (end - cursor) // step)
-            batch = ex.fetch_ohlcv(symbol, native_tf, since=cursor, limit=count)
-            rows = sorted((r for r in batch if cursor <= r[0] < end), key=lambda r: r[0])
-            if not rows or rows[0][0] != cursor:
-                raise RuntimeError(f"Incomplete Bitstamp history: {native_tf} at {cursor}")
+            rows = []
+            last_error = None
+            for attempt in range(7):
+                page_size = min(count, (1000, 1000, 500, 100, 100, 100, 100)[attempt])
+                try:
+                    batch = ex.fetch_ohlcv(symbol, native_tf, since=cursor, limit=page_size)
+                    candidates = sorted({r[0]: r for r in batch if cursor <= r[0] < end}.values(), key=lambda r: r[0])
+                    rows = []
+                    for row in candidates:
+                        if row[0] != cursor + len(rows) * step:
+                            break
+                        rows.append(row)
+                    if rows:
+                        break
+                    last_error = RuntimeError("No contiguous candle returned")
+                except Exception as exc:
+                    last_error = exc
+                print(f"Bitstamp {native_tf} retry {attempt + 1}/7 at {cursor}: {last_error}", flush=True)
+                delay = (2, 4, 8, 10, 10, 10)[min(attempt, 5)]
+                if attempt == 6 or time.monotonic() + delay > deadline:
+                    break
+                time.sleep(delay)
+            if not rows:
+                missing = (end - cursor) // step
+                if raw and 0 < missing <= tail_ok:
+                    print(f"Bitstamp {native_tf}: {missing} newest candle(s) unavailable; checking confirmation freshness")
+                    break
+                raise RuntimeError(f"Incomplete Bitstamp history: {native_tf} at {cursor}") from last_error
             raw.extend(rows)
             cursor = rows[-1][0] + step
-        if any(b[0] - a[0] != step for a, b in zip(raw, raw[1:])):
+        if not raw or any(b[0] - a[0] != step for a, b in zip(raw, raw[1:])):
             raise RuntimeError(f"Gap in Bitstamp {native_tf} history")
         print(f"Bitstamp {native_tf}: {len(raw)} closed candles fetched")
     else:
@@ -637,6 +664,17 @@ def strategy_entries(df, buy, sell):
 def check(args, symbol: str, tf: str, htf_tf: str) -> None:
     state_file = Path(f".state_{symbol.replace('/', '_')}_{tf}{'_' + TAG if TAG else ''}.json")
     ltf, htf = fetch(args, symbol, tf), fetch(args, symbol, htf_tf)
+    if args.source == "ccxt" and args.exchange == "bitstamp":
+        if ltf.empty or htf.empty:
+            raise RuntimeError("Empty Bitstamp history; no order sent")
+        now = pd.Timestamp.now(tz="UTC")
+        expected = now.floor(f"{tf_seconds(tf)}s") - pd.Timedelta(seconds=tf_seconds(tf))
+        if ltf["time"].iloc[-1] != expected:
+            raise RuntimeError("Latest signal candle unavailable or superseded; no order sent")
+        if USE_HTF:
+            required = ltf["time"].iloc[-1].floor(f"{tf_seconds(htf_tf)}s") - pd.Timedelta(seconds=tf_seconds(htf_tf))
+            if htf["time"].iloc[-1] < required:
+                raise RuntimeError("Confirmation candles do not reach latest signal candle; no order sent")
     dbg = {}
     buy, sell = compute(ltf, htf, tf_seconds(htf_tf), dbg)
     if args.source == "ccxt" and args.exchange == "bitstamp" and USE_HTF:
@@ -676,7 +714,7 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
     key = str(bar)
     age = (now - bar - pd.Timedelta(seconds=tf_seconds(tf))).total_seconds() / 60
     # Never execute an old entry, or an entry superseded by a later candle.
-    if key in sent or age > MAX_AGE_MIN or i != len(ltf) - 1:
+    if key in sent or age < 0 or age > MAX_AGE_MIN or i != len(ltf) - 1:
         return
     if DRY_RUN:
         print(f"[dry run] actionable strategy entry: {side} {bar}")
