@@ -292,7 +292,26 @@ def fetch_ccxt(exchange: str, symbol: str, tf: str) -> pd.DataFrame:
     native_tf = "1m" if tf == "3m" and exchange == "kraken" else tf
     limit = 720 if native_tf == "1m" and tf == "3m" else BARS
 
-    raw = ex.fetch_ohlcv(symbol, native_tf, limit=limit)
+    if exchange == "bitstamp":
+        # Equal wall-clock history for both timeframes, plus warm-up.
+        step = tf_seconds(native_tf) * 1000
+        end = (ex.milliseconds() // step) * step
+        start = ((end - 14 * 86400 * 1000) // step) * step
+        raw = []
+        cursor = start
+        while cursor < end:
+            count = min(1000, (end - cursor) // step)
+            batch = ex.fetch_ohlcv(symbol, native_tf, since=cursor, limit=count)
+            rows = sorted((r for r in batch if cursor <= r[0] < end), key=lambda r: r[0])
+            if not rows or rows[0][0] != cursor:
+                raise RuntimeError(f"Incomplete Bitstamp history: {native_tf} at {cursor}")
+            raw.extend(rows)
+            cursor = rows[-1][0] + step
+        if any(b[0] - a[0] != step for a, b in zip(raw, raw[1:])):
+            raise RuntimeError(f"Gap in Bitstamp {native_tf} history")
+        print(f"Bitstamp {native_tf}: {len(raw)} closed candles fetched")
+    else:
+        raw = ex.fetch_ohlcv(symbol, native_tf, limit=limit)
     df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
     df["time"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
 
@@ -620,6 +639,11 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
     ltf, htf = fetch(args, symbol, tf), fetch(args, symbol, htf_tf)
     dbg = {}
     buy, sell = compute(ltf, htf, tf_seconds(htf_tf), dbg)
+    if args.source == "ccxt" and args.exchange == "bitstamp" and USE_HTF:
+        missing = int(np.isnan(dbg["htf_close"][-1000:]).sum())
+        print(f"Missing confirmation values in latest 1000 candles: {missing}")
+        if missing:
+            raise RuntimeError("Incomplete confirmation coverage; no order sent")
     print_debug(symbol, tf, ltf, dbg, buy, sell, DEBUG_ROWS)
     events = strategy_entries(ltf, buy, sell)
     state = {} if DRY_RUN or not state_file.exists() else json.loads(state_file.read_text())
@@ -633,7 +657,7 @@ def check(args, symbol: str, tf: str, htf_tf: str) -> None:
         if not DRY_RUN:
             state_file.write_text(json.dumps({"sent": sorted(sent)[-100:], "trade": None}))
     for i, side, previous in events[-10:]:
-        print(f"Strategy entry: {ltf['time'].iloc[i]} {side} previous={previous}")
+        print(f"Strategy entry: {ltf['time'].iloc[i]} {side} previous={previous} price={ltf['close'].iloc[i]:.2f}")
     if live:
         if not url or not token:
             raise RuntimeError("Live bridge not configured")
