@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: four-line-alerts
@@ -26,24 +26,5 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - name: Check BTC 5m (do not trade)
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          BRIDGE_URL: ${{ secrets.BRIDGE_URL }}
-          BRIDGE_TOKEN: ${{ secrets.BRIDGE_TOKEN }}
-        run: python four_lines_alerts.py --once --source ccxt --exchange bitstamp --symbol BTC/USD --tf 5m --htf 3m --lens 3,6,15,43 --adx-len 22 --min-adx 14 --tp 4 --sl 1 --cooldown 3 --tag DO-NOT-TRADE
-
-      - name: Save alert state
-        if: always()
-        run: |
-          git config user.name "alerts-bot"
-          git config user.email "alerts-bot@users.noreply.github.com"
-          git add .state_*.json 2>/dev/null || true
-          if ! git diff --cached --quiet; then
-            git commit -m "update alert state"
-            for i in 1 2 3; do
-              git pull --rebase && git push && break
-              sleep 3
-            done
-          fi
+      - name: Check BTC 5m (DRY RUN)
+        run: python four_lines_alerts.py --once --source ccxt --exchange bitstamp --symbol BTC/USD --tf 5m --htf 3m --lens 3,6,15,43 --adx-len 22 --min-adx 14 --tp 4 --sl 1 --cooldown 3 --tag DO-NOT-TRADE --dry-run
