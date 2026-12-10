@@ -593,268 +593,97 @@ def print_debug(symbol: str, tf: str, ltf: pd.DataFrame, d: dict, buy, sell, row
 # SIGNAL AND TRADE TRACKING
 # ==================================================
 
+def strategy_entries(df, buy, sell):
+    """Replay Pine's single-position model; exits are submitted at the close
+    after entry, since Pine does not enable calc_on_order_fills.
+    Both-hit candles are treated as flat; their P&L is not inferred.
+    """
+    side = None
+    entry = 0.0
+    entry_i = -1
+    events = []
+    for i, row in enumerate(df.itertuples(index=False)):
+        if side is not None and i >= entry_i + 2:
+            tp = entry * (1 + TP_PCT / 100 if side == "BUY" else 1 - TP_PCT / 100)
+            sl = entry * (1 - SL_PCT / 100 if side == "BUY" else 1 + SL_PCT / 100)
+            if (row.high >= tp or row.low <= sl) if side == "BUY" else (row.low <= tp or row.high >= sl):
+                side = None
+        signal = "BUY" if buy[i] else "SELL" if sell[i] else None
+        if signal is not None and signal != side:
+            events.append((i, signal, side))
+            side, entry, entry_i = signal, float(row.close), i
+    return events
+
+
 def check(args, symbol: str, tf: str, htf_tf: str) -> None:
-    tag_txt = f" {TAG}" if TAG else ""
     state_file = Path(f".state_{symbol.replace('/', '_')}_{tf}{'_' + TAG if TAG else ''}.json")
-
-    ltf = fetch(args, symbol, tf)
-    htf = fetch(args, symbol, htf_tf)
+    ltf, htf = fetch(args, symbol, tf), fetch(args, symbol, htf_tf)
     dbg = {}
-
     buy, sell = compute(ltf, htf, tf_seconds(htf_tf), dbg)
     print_debug(symbol, tf, ltf, dbg, buy, sell, DEBUG_ROWS)
-
+    events = strategy_entries(ltf, buy, sell)
     state = {} if DRY_RUN or not state_file.exists() else json.loads(state_file.read_text())
     sent = set(state.get("sent", []))
     if state.get("last"):
         sent.add(state["last"])
-
-    trade = state.get("trade")
-
-    def save():
-        if DRY_RUN:
-            return
-        state_file.write_text(json.dumps({"sent": sorted(sent)[-20:], "trade": trade}))
-
-    def lock() -> bool:
-        """Save the state and push it to GitHub before any order goes out."""
-        save()
-        return persist_state()
-
-    is_live_run = (TAG == LIVE_TAG)
-    bridge_url = os.environ.get("BRIDGE_URL", "")
-    bridge_token = os.environ.get("BRIDGE_TOKEN", "")
-    bridge_ready = is_live_run and not DRY_RUN and bool(bridge_url) and bool(bridge_token)
-
-    tf_sec = tf_seconds(tf)
+    url, token = os.environ.get("BRIDGE_URL", ""), os.environ.get("BRIDGE_TOKEN", "")
+    live = TAG == LIVE_TAG and not DRY_RUN
     now = pd.Timestamp.now(tz="UTC")
-    n = len(ltf)
-    price_now = float(ltf["close"].iloc[-1])
-    keys = [str(t) for t in ltf["time"]]
-
-    hi = ltf["high"].to_numpy(float)
-    lo = ltf["low"].to_numpy(float)
-    cl = ltf["close"].to_numpy(float)
-
-    start = max(0, n - LOOKBACK)
-    trade_idx = -1
-
-    if trade:
-        if trade["bar"] in keys:
-            trade_idx = keys.index(trade["bar"])
-            start = min(start, trade_idx + 1)
-        else:
-            print("Open trade dropped: its entry candle is no longer in the loaded data")
-            trade = None
-            save()
-
-    for i in range(start, n):
-        bar_open = ltf["time"].iloc[i]
-        bar_close = bar_open + pd.Timedelta(seconds=tf_sec)
-        age_min = max(0.0, (now - bar_close).total_seconds() / 60)
-        when = f"candle closed {age_min:.0f} min ago ({bar_close:%H:%M} UTC)"
-
-        # ------------------------------------------
-        # CHECK TAKE PROFIT AND STOP LOSS
-        # (the real TP/SL live on Delta; this only updates the script's own record)
-        # ------------------------------------------
-        if trade is not None and i > trade_idx:
-            is_long = trade["side"] == "BUY"
-            hit_tp = hi[i] >= trade["tp"] if is_long else lo[i] <= trade["tp"]
-            hit_sl = lo[i] <= trade["sl"] if is_long else hi[i] >= trade["sl"]
-
-            if hit_tp or hit_sl:
-                if hit_tp and hit_sl:
-                    head = "TP AND SL BOTH TOUCHED IN ONE CANDLE (order unknown, check your chart)"
-                    result = ""
-                elif hit_tp:
-                    head = "TAKE PROFIT HIT"
-                    result = f"\nResult: +{TP_PCT}%"
-                else:
-                    head = "STOP LOSS HIT"
-                    result = f"\nResult: -{SL_PCT}%"
-
-                telegram_safe(
-                    f"{head} ({trade['side']})\n"
-                    f"{symbol} ({tf}{tag_txt})\n"
-                    f"Entry {px(trade['entry'])} | TP {px(trade['tp'])} | SL {px(trade['sl'])}\n"
-                    f"Hit on the {when}{result}"
-                )
-                trade = None
-                save()
-
-        # ------------------------------------------
-        # CHECK NEW SIGNAL
-        # ------------------------------------------
-        side = "BUY" if buy[i] else "SELL" if sell[i] else None
-        if side is None:
-            continue
-
-        # ------------------------------------------
-        # OPPOSITE SIGNAL EXIT
-        # ------------------------------------------
-        if trade is not None and i > trade_idx and trade["side"] != side:
-            old = trade
-            pnl = (cl[i] / old["entry"] - 1) * 100
-            if old["side"] == "SELL":
-                pnl = -pnl
-
-            # forget the old trade and lock that BEFORE any close order goes out
-            trade = None
-            locked = lock()
-
-            telegram_safe(
-                f"OPPOSITE SIGNAL - strategy closes the {old['side']} ({symbol} {tf}{tag_txt})\n"
-                f"Entry {px(old['entry'])}, closed at {px(cl[i])}\n"
-                f"Result: {pnl:+.2f}%\n"
-                f"{when[0].upper() + when[1:]}"
-            )
-
-            # close the real Delta position, only if this script really opened one
-            if bridge_ready and old.get("live"):
-                if not locked:
-                    telegram_safe(
-                        f"CLOSE NOT SENT to Delta for the {old['side']}: could not lock state. "
-                        f"Close it manually."
-                    )
-                else:
-                    close_side = "sell" if old["side"] == "BUY" else "buy"
-                    out = bridge_send(bridge_url, bridge_token, {
-                        "action": "close",
-                        "side": close_side,
-                        "size": 1,
-                        "reduce_only": True,
-                        "signal_id": f"{symbol}-{tf}-{TAG}-{bar_open}-close",
-                    })
-                    if out["result"] == "ok":
-                        telegram_safe(f"CLOSE SENT to Delta for the {old['side']} ({symbol} {tf}).")
-                    else:
-                        why = f" ({out['msg']})" if out["msg"] else ""
-                        pos = bridge_position(bridge_url, bridge_token)
-                        if pos is not None and pos["size"] == 0:
-                            telegram_safe(
-                                f"CLOSE for the {old['side']}: the bridge gave no clear answer{why}, "
-                                f"but Delta is FLAT now, so it is closed."
-                            )
-                        elif pos is not None:
-                            held = f"{'long' if pos['size'] > 0 else 'short'} of {abs(pos['size'])}"
-                            telegram_safe(
-                                f"CLOSE NOT CONFIRMED for the {old['side']}{why}: Delta still holds a {held}. "
-                                f"CLOSE IT MANUALLY."
-                            )
-                        else:
-                            telegram_safe(
-                                f"CLOSE STATUS UNKNOWN for the {old['side']}{why}, and Delta could not be checked. "
-                                f"Check Delta manually before trusting the next order."
-                            )
-
-        # ------------------------------------------
-        # DUPLICATE ALERT PROTECTION
-        # ------------------------------------------
-        key = str(bar_open)
-        if key in sent or i < n - LOOKBACK:
-            continue
-
-        price = cl[i]
-
-        if side == "BUY":
-            tp = price * (1 + TP_PCT / 100)
-            sl = price * (1 - SL_PCT / 100)
-        else:
-            tp = price * (1 - TP_PCT / 100)
-            sl = price * (1 + SL_PCT / 100)
-
-        moved = (price_now / price - 1) * 100
-        note = ""
-        if trade is not None:
-            note = f"\nNote: a {trade['side']} from earlier is still open (the strategy ignores repeat signals)"
-
-        # ------------------------------------------
-        # SEND TELEGRAM ALERT (a Telegram failure must not block the order)
-        # ------------------------------------------
-        telegram_safe(
-            f"FOUR LINE SYSTEM {side}\n"
-            f"{symbol} ({tf}{tag_txt})\n"
-            f"Signal {when}\n"
-            f"Entry ~ {px(price)}\n"
-            f"Price now ~ {px(price_now)} ({moved:+.2f}% since entry)\n"
-            f"TP {px(tp)} (+{TP_PCT}%)\n"
-            f"SL {px(sl)} (-{SL_PCT}%){note}"
-        )
-
-        # ------------------------------------------
-        # DECIDE IF A DELTA ORDER SHOULD GO OUT
-        # ------------------------------------------
-        skip = None
-        if is_live_run:
-            if DRY_RUN:
-                skip = "dry run"
-            elif not bridge_url or not bridge_token:
-                skip = "bridge is not configured"
-            elif trade is not None:
-                skip = f"a {trade['side']} is already open, so the strategy ignores this repeat"
-            elif age_min > MAX_AGE_MIN:
-                skip = f"the signal is {age_min:.0f} min old"
-
-        # mark this signal as handled first, so it can never fire twice
+    def save():
+        if not DRY_RUN:
+            state_file.write_text(json.dumps({"sent": sorted(sent)[-100:], "trade": None}))
+    for i, side, previous in events[-10:]:
+        print(f"Strategy entry: {ltf['time'].iloc[i]} {side} previous={previous}")
+    if live:
+        if not url or not token:
+            raise RuntimeError("Live bridge not configured")
+        pos = bridge_position(url, token)
+        if pos is None:
+            raise RuntimeError("Cannot verify Delta position; no order sent")
+        if pos["size"] and not pos["protected"]:
+            telegram_safe("WARNING: Delta position has no tracked protection. Check Delta manually.")
+            raise RuntimeError("Unprotected position; no new order sent")
+        if abs(pos["size"]) > 1:
+            raise RuntimeError("Unexpected Delta size; no order sent")
+    if not events:
+        return
+    i, side, previous = events[-1]
+    bar = ltf["time"].iloc[i]
+    key = str(bar)
+    age = (now - bar - pd.Timedelta(seconds=tf_seconds(tf))).total_seconds() / 60
+    # Never execute an old entry, or an entry superseded by a later candle.
+    if key in sent or age > MAX_AGE_MIN or i != len(ltf) - 1:
+        return
+    if DRY_RUN:
+        print(f"[dry run] actionable strategy entry: {side} {bar}")
+        return
+    if not live:
+        telegram_safe(f"STRATEGY ENTRY {side} {symbol} {tf} {bar}")
         sent.add(key)
-        opened_here = False
-        if trade is None:
-            trade = {
-                "side": side,
-                "entry": price,
-                "tp": tp,
-                "sl": sl,
-                "bar": key,
-                "live": False,
-            }
-            trade_idx = i
-            opened_here = True
-
-        if not is_live_run:
-            save()
-            continue
-
-        if skip is None:
-            # lock state to GitHub BEFORE the order, so a crash can't repeat it
-            if not lock():
-                skip = "could not lock state, so the order was not risked"
-
-        if skip is not None:
-            print(f"Delta bridge: no order ({skip})")
-            if opened_here and bridge_ready:
-                # no order went out, so there is no real trade: do not let a phantom trade block later signals
-                trade = None
-                skip += ". A later signal can still enter"
-            save()
-            if not DRY_RUN and bridge_url and bridge_token:
-                telegram_safe(f"NO ORDER placed on Delta for this {side}: {skip}.")
-            continue
-
-        sig_id = f"{symbol}-{tf}-{TAG}-{key}"
-        out = bridge_send(bridge_url, bridge_token, {
-            "side": "buy" if side == "BUY" else "sell",
-            "size": 1,
-            "signal_id": sig_id,
-            "tp_pct": TP_PCT,
-            "sl_pct": SL_PCT,
-        })
-
-        if out["result"] == "ok":
-            if opened_here:
-                trade["live"] = True
-            telegram_safe(f"ORDER SENT to Delta: {side} (size 1) for {symbol} {tf}.")
-        else:
-            # no clear "ok": ask Delta what really happened instead of guessing
-            live, text = after_failed_open(bridge_url, bridge_token, side, out, sig_id)
-            if live is False:
-                if opened_here:
-                    trade = None  # nothing real is open: later signals may enter
-            elif opened_here:
-                trade["live"] = True  # open, or not known: keep it so an opposite signal still tries to close it
-            telegram_safe(text)
-
         save()
+        return
+    wanted = 1 if side == "BUY" else -1
+    sent.add(key)
+    save()
+    if not persist_state():
+        raise RuntimeError("Could not persist signal; no order sent")
+    if pos["size"] == wanted:
+        print("Delta already holds requested direction; no order sent")
+        return
+    sig_id = f"{symbol}-{tf}-{TAG}-{key}"
+    if pos["size"]:
+        out = bridge_send(url, token, {"action": "close", "side": "sell" if pos["size"] > 0 else "buy", "size": 1, "signal_id": sig_id + "-close"})
+        pos = bridge_position(url, token)
+        if out["result"] != "ok" or pos is None or pos["size"] != 0:
+            telegram_safe("Reversal stopped: Delta closure not confirmed. Check Delta.")
+            raise RuntimeError("Closure not confirmed; no new entry")
+    out = bridge_send(url, token, {"action": "open", "side": side.lower(), "size": 1, "signal_id": sig_id, "tp_pct": TP_PCT, "sl_pct": SL_PCT})
+    pos = bridge_position(url, token)
+    if out["result"] == "ok" and pos is not None and pos["size"] == wanted and pos["protected"]:
+        telegram_safe(f"STRATEGY ENTRY {side}: Delta position confirmed, size 1, protection tracked. {symbol} {tf}")
+    else:
+        telegram_safe(f"STRATEGY ENTRY {side}: order/protection not confirmed. Check Delta manually. {out['msg']}")
+        raise RuntimeError("Entry or protection not confirmed")
 
 
 # ==================================================
