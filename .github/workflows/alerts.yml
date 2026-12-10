@@ -27,4 +27,4 @@ jobs:
       - run: pip install -r requirements.txt
 
       - name: Check BTC 5m (DRY RUN)
-        run: python four_lines_alerts.py --once --source ccxt --exchange bitstamp --symbol BTC/USD --tf 5m --htf 3m --lens 3,6,15,43 --adx-len 22 --min-adx 14 --tp 4 --sl 1 --cooldown 3 --tag DO-NOT-TRADE --dry-run
+        run: python four_lines_alerts.py --once --source ccxt --exchange bitstamp --symbol BTC/USD --tf 5m --htf 3m --lens 3,6,15,43 --adx-len 22 --min-adx 14 --tp 4 --sl 1 --cooldown 3 --tag DO-NOT-TRADE --dry-run --debug-rows 1000
