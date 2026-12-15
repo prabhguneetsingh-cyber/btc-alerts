@@ -1,0 +1,46 @@
+name: Four Lines 15m Telegram Only
+
+on:
+  schedule:
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: four-lines-15m-alert-only
+  cancel-in-progress: false
+
+jobs:
+  alerts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: pip install numpy pandas requests ccxt
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: .state_BTC_USD_15m_ALERT_ONLY.json
+          key: four-lines-15m-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            four-lines-15m-state-
+
+      - name: Check closed candles
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python four_lines_15m_alerts.py --exchange kraken --symbol BTC/USD --tf 15m --htf 15m --lens 5,11,14,33 --adx-len 20 --min-adx 22 --tp 1 --sl 1 --cooldown 4 --tag ALERT_ONLY --once
+
+      - uses: actions/cache/save@v4
+        if: always() && hashFiles('.state_BTC_USD_15m_ALERT_ONLY.json') != ''
+        with:
+          path: .state_BTC_USD_15m_ALERT_ONLY.json
+          key: four-lines-15m-state-${{ github.run_id }}-${{ github.run_attempt }}
